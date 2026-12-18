@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Digital Flowers — Voxel Bouquet 9:16</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: #e8dce2;
+    }
+    .stage {
+      position: relative;
+      height: min(100vh, 100vw * 16 / 9);
+      width: min(100vw, 100vh * 9 / 16);
+      background: #000000;
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.9);
+      overflow: hidden;
+    }
+    .title-overlay {
+      position: absolute;
+      top: 26px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 90%;
+      text-align: center;
+      z-index: 10;
+      pointer-events: none;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: clamp(15px, 2.5vh, 21px);
+      line-height: 1.35;
+      font-style: italic;
+      color: #f8e8ee;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.95), 0 0 18px rgba(210, 148, 168, 0.32);
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+    .hud {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      z-index: 10;
+      width: max-content;
+      max-width: 94%;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    button {
+      background: rgba(20, 16, 22, 0.82);
+      color: #f3e6ec;
+      border: 1px solid rgba(240, 206, 218, 0.22);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 11px;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      transition: background 0.2s ease, transform 0.15s ease;
+    }
+    button:hover {
+      background: rgba(58, 40, 50, 0.95);
+      transform: translateY(-1px);
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="title-overlay">Un ramo hermoso para la niña mas hermosa del universo 💕</div>
+    <canvas id="scene"></canvas>
+    <div class="hud">
+      <button id="btnRebuild">Reconstruir</button>
+      <button id="btnToggleSpin">Pausar giro</button>
+      <button id="btnVoxel">Modo: Voxels</button>
+    </div>
+  </div>
+
+  <script>
+    const stage = document.querySelector(".stage");
+    const canvas = document.getElementById("scene");
+    const ctx = canvas.getContext("2d");
+
+    let width = 0, height = 0, dpr = 1;
+    function resize() {
+      const rect = stage.getBoundingClientRect();
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = rect.width;
+      height = rect.height;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0; a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    const rand = mulberry32(20261217);
+
+    const codeLines = [
+      "def build_rose_points(points, axis, light, dark, spin, spacing):",
+      "    frame = flower_frame(axis, spin)",
+      "    origin = DOME_CENTER + axis * 1.60",
+      "    petals = 17",
+      "    for k in range(petals):",
+      "        q = k / petals",
+      "        reach = ROSE_SIZE * (0.95 + 0.22 * q)",
+      "        curl = 0.55 * q * smoothstep(0.62, 1.0, s)",
+      "        angle = GOLDEN * k + spin",
+      "        pos = origin + local @ frame",
+      "        color = mix(rgb(112, 62, 78), rgb(218, 166, 180), clip(tone, 0, 1))",
+      "    points.add(grid[part], nrm[part], mask)"
+    ];
+
+    function normVec(x, y, z) {
+      const l = Math.hypot(x, y, z) || 1;
+      return [x / l, y / l, z / l];
+    }
+    function cross(a, b) {
+      return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+      ];
+    }
+    function buildBasis(dir) {
+      const up = normVec(dir[0], dir[1], dir[2]);
+      const ref = Math.abs(up[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+      const right = normVec(...cross(ref, up));
+      const fwd = cross(up, right);
+      return { right, up, fwd };
+    }
+    function toWorld(basis, cx, cy, cz, lx, ly, lz) {
+      return [
+        cx + basis.right[0] * lx + basis.up[0] * ly + basis.fwd[0] * lz,
+        cy + basis.right[1] * lx + basis.up[1] * ly + basis.fwd[1] * lz,
+        cz + basis.right[2] * lx + basis.up[2] * ly + basis.fwd[2] * lz
+      ];
+    }
+    function smoothstep(a, b, x) {
+      const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+      return t * t * (3 - 2 * t);
+    }
+
+    const voxels = [];
+    function pushVoxel(x, y, z, r, g, b, size = 1, kind = "flower") {
+      const len = Math.hypot(x, y, z) || 1;
+      const spread = 3.0 + rand() * 2.8;
+      voxels.push({
+        x, y, z,
+        bx: (x / len) * spread + (rand() - 0.5) * 0.9,
+        by: (y / len) * spread + (rand() - 0.5) * 0.9,
+        bz: (z / len) * spread + (rand() - 0.5) * 0.9,
+        r: Math.max(0, Math.min(255, r)),
+        g: Math.max(0, Math.min(255, g)),
+        b: Math.max(0, Math.min(255, b)),
+        size,
+        kind
+      });
+    }
+
+    // 1. Envoltura dusty rose / blush del video
+    const wrapLayers = [
+      { radScale: 1.0,  yBot: -2.42, yTop: 0.36, turns: 16, col: [164, 118, 134], rim: [232, 198, 210] },
+      { radScale: 0.93, yBot: -2.02, yTop: 0.52, turns: 18, col: [216, 178, 190], rim: [246, 228, 234] }
+    ];
+
+    for (const layer of wrapLayers) {
+      const rows = 56;
+      const cols = 78;
+      for (let iy = 0; iy < rows; iy++) {
+        const s = iy / (rows - 1);
+        const yBase = layer.yBot + s * (layer.yTop - layer.yBot);
+        const rBase = (0.36 + 0.98 * Math.pow(s, 1.15) - 0.14 * Math.sin(s * Math.PI)) * layer.radScale;
+        for (let ia = 0; ia < cols; ia++) {
+          const a = (ia / cols) * Math.PI * 2;
+          const fold = Math.sin(a * layer.turns) * 0.055 * (0.3 + s);
+          const backLift = Math.max(0, -Math.cos(a)) * 0.28 * s;
+          const r = rBase + fold;
+          const x = Math.sin(a) * r;
+          const z = Math.cos(a) * r * 0.88 - 0.08;
+          const y = yBase + backLift + Math.abs(Math.sin(a * 4)) * 0.04 * s;
+
+          const shade = 0.72 + 0.28 * Math.sin(a * layer.turns + 0.6) + (s - 0.4) * 0.15;
+          const isRim = s > 0.93;
+          const cr = isRim ? layer.rim[0] : layer.col[0] * shade;
+          const cg = isRim ? layer.rim[1] : layer.col[1] * shade;
+          const cb = isRim ? layer.rim[2] : layer.col[2] * shade;
+          pushVoxel(x, y, z, cr, cg, cb, 0.92, "wrap");
+        }
+      }
+    }
+
+    // Cinturón y moño en rosa empolvado claro
+    for (let ia = 0; ia < 60; ia++) {
+      const a = (ia / 60) * Math.PI * 2;
+      for (let iy = -1; iy <= 1; iy++) {
+        const y = -1.68 + iy * 0.055;
+        const r = 0.42;
+        pushVoxel(Math.sin(a) * r, y, Math.cos(a) * r * 0.88 - 0.08, 224, 186, 198, 0.9, "ribbon");
+      }
+    }
+    for (const side of [-1, 1]) {
+      for (let t = 0; t <= 16; t++) {
+        const u = t / 16;
+        for (let w = -2; w <= 2; w++) {
+          const lx = side * (0.06 + Math.sin(u * Math.PI) * 0.36);
+          const ly = -1.68 + Math.cos(u * Math.PI) * 0.11 + w * 0.025;
+          const lz = 0.34 + Math.sin(u * Math.PI) * 0.08;
+          pushVoxel(lx, ly, lz, 236, 204, 214, 0.88, "ribbon");
+        }
+      }
+      for (let t = 0; t <= 12; t++) {
+        const u = t / 12;
+        pushVoxel(side * (0.06 + u * 0.24), -1.72 - u * 0.48, 0.36 + u * 0.03, 204, 162, 176, 0.84, "ribbon");
+      }
+    }
+
+    // 2. Hojas verde salvia / eucalipto apagado
+    for (let i = 0; i < 650; i++) {
+      const a = rand() * Math.PI * 2;
+      const rad = 0.55 + rand() * 1.15;
+      const x = Math.cos(a) * rad;
+      const z = Math.sin(a) * rad * 0.85 - 0.06;
+      const y = 0.2 + rand() * 0.72;
+      const sh = 0.78 + rand() * 0.4;
+      pushVoxel(x, y, z, 78 * sh, 108 * sh, 86 * sh, 0.86, "leaf");
+    }
+
+    // 3. Rosas en tonos dusty rose / ciruela del video
+    const GOLDEN = 2.399963229728653;
+    function addRose(cx, cy, cz, dir, radius, variant = 0) {
+      const basis = buildBasis(dir);
+      const petals = 17;
+      for (let k = 0; k < petals; k++) {
+        const q = k / petals;
+        const reach = radius * (0.45 + 0.62 * q);
+        const angle = GOLDEN * k;
+        const cA = Math.cos(angle), sA = Math.sin(angle);
+
+        const ns = 6;
+        const nu = 7;
+        for (let is = 0; is < ns; is++) {
+          const s = 0.22 + 0.78 * (is / (ns - 1));
+          const curl = 0.42 * q * smoothstep(0.62, 1.0, s);
+          const height = reach * (0.85 * s - 0.22 * q * s * s);
+          const rad = reach * (0.14 + 0.68 * s * (0.45 + 0.55 * q)) + curl * radius * 0.35;
+
+          for (let iu = 0; iu < nu; iu++) {
+            const u = -1 + 2 * (iu / (nu - 1));
+            const spread = u * 0.68 * (0.7 + 0.3 * q);
+            const theta = angle + spread;
+            const edge = 1 - u * u;
+
+            const lx = Math.cos(theta) * (rad + edge * 0.04 * radius);
+            const lz = Math.sin(theta) * (rad + edge * 0.04 * radius);
+            const ly = height + (1 - edge) * 0.04 * radius;
+
+            const [wx, wy, wz] = toWorld(basis, cx, cy, cz, lx, ly, lz);
+            const tone = Math.min(1, 0.14 + 0.72 * q + 0.26 * s);
+
+            const shift = variant === 1 ? 10 : variant === 2 ? -8 : 0;
+            const cr = 112 + 106 * tone + shift;
+            const cg = 62 + 104 * tone + shift * 0.4;
+            const cb = 78 + 102 * tone + shift * 0.6;
+            pushVoxel(wx, wy, wz, cr, cg, cb, 0.78, "rose");
+          }
+        }
+      }
+    }
+
+    // 4. Lirios dusty rose / magenta apagado con bordes blanco-rosados y pecas
+    function addLily(cx, cy, cz, dir, scale) {
+      const basis = buildBasis(dir);
+      const petals = 6;
+      for (let p = 0; p < petals; p++) {
+        const angle = (p / petals) * Math.PI * 2;
+        const cA = Math.cos(angle), sA = Math.sin(angle);
+
+        for (let iu = 0; iu < 16; iu++) {
+          const tu = iu / 15;
+          const petalW = Math.sin(Math.pow(tu, 0.85) * Math.PI) * 0.30 * scale;
+          const petalLen = (0.06 + tu * 0.90) * scale;
+          const arch = Math.sin(tu * Math.PI * 0.76) * 0.30 - tu * tu * 0.28;
+
+          for (let iv = -4; iv <= 4; iv++) {
+            const tv = iv / 4;
+            const px = tv * petalW;
+            const pz = petalLen;
+            const py = arch * scale + (1 - Math.abs(tv)) * 0.035;
+
+            const lx = px * cA + pz * sA;
+            const lz = -px * sA + pz * cA;
+            const [wx, wy, wz] = toWorld(basis, cx, cy, cz, lx, py, lz);
+
+            const isMid = Math.abs(tv) < 0.26;
+            const isEdge = Math.abs(tv) > 0.74;
+            const isBase = Math.max(0, 1 - tu * 2.2);
+            const speckle = tu > 0.14 && tu < 0.56 && Math.abs(tv) < 0.62 && rand() < 0.13;
+
+            let cr, cg, cb;
+            if (speckle) {
+              cr = 88; cg = 30; cb = 48;
+            } else if (isMid) {
+              cr = 188 + 46 * isBase;
+              cg = 86 + 128 * isBase;
+              cb = 118 + 92 * isBase;
+            } else if (isEdge) {
+              cr = 246;
+              cg = 228 + 12 * tu;
+              cb = 234 + 10 * tu;
+            } else {
+              cr = 226 + 18 * tu;
+              cg = 158 + 56 * tu;
+              cb = 182 + 44 * tu;
+            }
+            pushVoxel(wx, wy, wz, cr, cg, cb, 0.76, "lily");
+          }
+        }
+      }
+      for (let s = 0; s < 6; s++) {
+        const a = (s / 6) * Math.PI * 2 + 0.25;
+        for (let h = 1; h <= 6; h++) {
+          const th = h / 6;
+          const [wx, wy, wz] = toWorld(
+            basis, cx, cy, cz,
+            Math.cos(a) * 0.20 * th * scale,
+            (0.06 + th * 0.38) * scale,
+            Math.sin(a) * 0.20 * th * scale
+          );
+          if (h === 6) {
+            pushVoxel(wx, wy, wz, 224, 152, 68, 0.76, "stamen");
+          } else {
+            pushVoxel(wx, wy, wz, 238, 224, 206, 0.50, "stamen");
+          }
+        }
+      }
+    }
+
+    // 5. Domo de rosas y lirios
+    const roses = [
+      { pos: [0.0,   1.38,  0.14], dir: [0.0,   0.96,  0.26], r: 0.54, v: 0 },
+      { pos: [-0.82, 1.02,  0.40], dir: [-0.52, 0.78,  0.36], r: 0.52, v: 1 },
+      { pos: [0.82,  1.04,  0.34], dir: [0.52,  0.78,  0.34], r: 0.52, v: 2 },
+      { pos: [-0.54, 0.56,  0.78], dir: [-0.36, 0.52,  0.76], r: 0.48, v: 0 },
+      { pos: [0.56,  0.58,  0.74], dir: [0.38,  0.54,  0.76], r: 0.48, v: 1 },
+      { pos: [0.0,   0.86, -0.68], dir: [0.0,   0.82, -0.58], r: 0.52, v: 2 },
+      { pos: [-0.90, 0.86, -0.42], dir: [-0.62, 0.68, -0.38], r: 0.48, v: 0 },
+      { pos: [0.90,  0.88, -0.40], dir: [0.62,  0.68, -0.36], r: 0.48, v: 1 },
+      { pos: [0.0,   0.52,  0.22], dir: [0.0,   0.98,  0.20], r: 0.44, v: 2 }
+    ];
+    for (const r of roses) addRose(r.pos[0], r.pos[1], r.pos[2], r.dir, r.r, r.v);
+
+    const lilies = [
+      { pos: [-0.50, 1.36, -0.22], dir: [-0.36, 0.92, -0.14], s: 0.90 },
+      { pos: [0.52,  1.34, -0.24], dir: [0.36,  0.92, -0.16], s: 0.90 },
+      { pos: [0.02,  0.42,  0.92], dir: [0.02,  0.42,  0.90], s: 0.86 },
+      { pos: [-1.14, 0.54,  0.14], dir: [-0.82, 0.54,  0.18], s: 0.82 },
+      { pos: [1.14,  0.56,  0.12], dir: [0.82,  0.54,  0.16], s: 0.82 }
+    ];
+    for (const l of lilies) addLily(l.pos[0], l.pos[1], l.pos[2], l.dir, l.s);
+
+    // Controles
+    let autoSpin = true;
+    let voxelMode = true;
+    let yaw = 0.22;
+    let pitch = -0.12;
+    let zoom = 1.0;
+    let burstProgress = 0.0;
+
+    document.getElementById("btnRebuild").addEventListener("click", () => { burstProgress = 0; });
+    document.getElementById("btnToggleSpin").addEventListener("click", (e) => {
+      autoSpin = !autoSpin;
+      e.target.textContent = autoSpin ? "Pausar giro" : "Reanudar giro";
+    });
+    document.getElementById("btnVoxel").addEventListener("click", (e) => {
+      voxelMode = !voxelMode;
+      e.target.textContent = voxelMode ? "Modo: Voxels" : "Modo: Puntos";
+    });
+
+    let dragging = false, lastX = 0, lastY = 0;
+    canvas.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    window.addEventListener("pointerup", () => { dragging = false; });
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      yaw += (e.clientX - lastX) * 0.008;
+      pitch = Math.max(-1.05, Math.min(1.05, pitch + (e.clientY - lastY) * 0.008));
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      zoom = Math.max(0.6, Math.min(1.9, zoom - e.deltaY * 0.001));
+    }, { passive: false });
+
+    function project(x, y, z, cy, sy, cp, sp, fov, camZ, cx, cyScreen) {
+      const x1 = x * cy + z * sy;
+      const z1 = -x * sy + z * cy;
+      const y1 = y * cp - z1 * sp;
+      const z2 = y * sp + z1 * cp;
+
+      const depth = camZ - z2;
+      if (depth <= 0.25) return null;
+      const scale = (fov / depth) * zoom;
+      return { sx: cx + x1 * scale, sy: cyScreen - y1 * scale, depth, scale };
+    }
+
+    let lastTime = performance.now();
+    let codeScroll = 0;
+
+    function render(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+
+      if (autoSpin && !dragging) yaw += dt * 0.34;
+      if (burstProgress < 1) burstProgress = Math.min(1, burstProgress + dt * 0.56);
+      const ease = 1 - Math.pow(1 - burstProgress, 3);
+
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, width, height);
+
+      codeScroll = (codeScroll + dt * 20) % 18;
+      ctx.save();
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.fillStyle = "rgba(198, 174, 188, 0.14)";
+      for (let y = height * 0.68 - codeScroll, i = 0; y < height + 20; y += 18, i++) {
+        ctx.fillText(codeLines[i % codeLines.length], 14, y);
+      }
+      ctx.restore();
+
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const fov = Math.min(width * 1.5, height * 0.88);
+      const camZ = 7.4;
+      const cx = width * 0.5;
+      const cyScreen = height * 0.54;
+
+      const drawList = [];
+      for (let i = 0; i < voxels.length; i++) {
+        const v = voxels[i];
+        const x = v.bx + (v.x - v.bx) * ease;
+        const y = v.by + (v.y - v.by) * ease;
+        const z = v.bz + (v.z - v.bz) * ease;
+
+        const p = project(x, y, z, cy, sy, cp, sp, fov, camZ, cx, cyScreen);
+        if (p) drawList.push({ p, v });
+      }
+
+      // Mariposa azul del video
+      const tB = now * 0.0012;
+      const flap = Math.sin(now * 0.015) * 0.78;
+      const bx = Math.cos(tB) * 1.85;
+      const by = 1.65 + Math.sin(tB * 2.2) * 0.4;
+      const bz = Math.sin(tB) * 1.4;
+      for (const side of [-1, 1]) {
+        for (let u = 1; u <= 6; u++) {
+          const tu = u / 6;
+          for (let w = -3; w <= 3; w++) {
+            const tw = w / 3;
+            const shape = tw > 0 ? 1.15 : 0.72;
+            const wx = side * (0.04 + tu * 0.34 * shape);
+            const wz = tw * 0.22 * Math.sin(tu * Math.PI * 0.85);
+            const wy = Math.abs(wx) * Math.sin(flap) * 1.25;
+            const p = project(bx + wx, by + wy, bz + wz, cy, sy, cp, sp, fov, camZ, cx, cyScreen);
+            if (p) {
+              drawList.push({
+                p,
+                v: { r: 92 + tu * 75, g: 176 + tu * 46, b: 242, size: 0.68, kind: "butterfly" }
+              });
+            }
+          }
+        }
+      }
+
+      drawList.sort((a, b) => b.p.depth - a.p.depth);
+
+      for (let i = 0; i < drawList.length; i++) {
+        const { p, v } = drawList[i];
+        const light = Math.max(0.5, Math.min(1.16, 1.44 - p.depth * 0.11));
+        const r = Math.min(255, (v.r * light) | 0);
+        const g = Math.min(255, (v.g * light) | 0);
+        const b = Math.min(255, (v.b * light) | 0);
+        const size = Math.max(1.3, p.scale * 0.056 * v.size);
+
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        if (voxelMode) {
+          ctx.fillRect(p.sx - size * 0.5, p.sy - size * 0.5, size, size);
+        } else {
+          ctx.beginPath();
+          ctx.arc(p.sx, p.sy, size * 0.52, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      requestAnimationFrame(render);
+    }
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
